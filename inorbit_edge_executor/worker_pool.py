@@ -158,6 +158,10 @@ class WorkerPool:
         # in the behavior tree are marked as changed (one ends, another starts); or also nodes
         # change and then the worker itself changes (marked as completed). We should not save
         # the object to DB multiple times in these cases.
+        if self._workers.get(worker.id(), worker) is not worker:
+            # The mission was resumed by a new worker while this one was still pausing. Saving
+            # this one would mark the mission as paused again.
+            return
         if self._running:
             await self.persist(worker)
 
@@ -203,7 +207,7 @@ class WorkerPool:
             worker = self.build_worker_from_serialized(worker_state)
             logger.debug(f"Worker from serialized: {worker}")
             # If the worker was paused, resume it
-            await worker.resume()
+            resumed = await worker.resume()
             # Worker is being executed, it should be tracked in memory
             self._workers[worker._mission.id] = worker
             worker.subscribe(self)
@@ -211,6 +215,12 @@ class WorkerPool:
             # Start executing this mission. The behavior tree will resume from last
             # non-executed node
             asyncio.create_task(worker.execute())
+            if resumed:
+                # The resumed node was already started, so it won't notify until it finishes.
+                # Persist now, or the mission stays paused in the DB and a restart skips it.
+                # Done after starting the task so that a pause or abort received while saving
+                # finds a running worker.
+                await self.persist(worker)
         except Exception as e:
             logger.warning(
                 f"Could not build worker {worker_state.mission_id} from serialized version. "
