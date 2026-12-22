@@ -42,3 +42,12 @@ async def test_timeout_node_succeeds_when_wrapped_node_succeeds():
     node = TimeoutNode(60, DummyNode())
     await node.execute()
     assert node.state == NODE_STATE_SUCCESS
+
+
+@pytest.mark.asyncio
+async def test_timeout_node_succeeds_if_resumed_late_after_wrapped_node_ended():
+    # Paused after the wrapped node ended, and resumed when the timeout had already elapsed
+    wrapped_node = DummyNode(state=NODE_STATE_SUCCESS)
+    node = TimeoutNode(1, wrapped_node, state=NODE_STATE_PAUSED, start_ts=1)
+    await node.execute()
+    assert node.state == NODE_STATE_SUCCESS

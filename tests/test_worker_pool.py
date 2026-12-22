@@ -5,8 +5,9 @@ import httpx
 import pytest
 import pytest_asyncio
 from pytest_httpx import HTTPXMock
-from inorbit_edge_executor.behavior_tree import NODE_STATE_RUNNING, WaitNode
+from inorbit_edge_executor.behavior_tree import NODE_STATE_PAUSED, NODE_STATE_RUNNING, WaitNode
 from inorbit_edge_executor.datatypes import MissionRuntimeOptions
+from inorbit_edge_executor.exceptions import MissionNotFoundException
 from inorbit_edge_executor.inorbit import InOrbitAPI, MissionState
 from inorbit_edge_executor.mission import Mission
 from inorbit_edge_executor.sqlite_backend import SqliteDB
@@ -61,11 +62,8 @@ async def pause_mission(pool: WorkerPool):
     """Pauses the mission in the middle of its wait step"""
     await wait_until_running(pool)
     await pool.pause_mission(MISSION_ID)
-
-    async def is_paused():
-        return (await pool._db.fetch_mission(MISSION_ID)).state["paused"]
-
-    await wait_until(is_paused)
+    # Already saved when pause_mission() returns
+    assert (await pool._db.fetch_mission(MISSION_ID)).state["paused"]
 
 
 async def submit_mission(pool: WorkerPool):
@@ -212,16 +210,16 @@ async def test_mission_paused_before_its_tree_starts_stays_paused(
         # Runs after the task for the tree is created, but before the tree starts
         pauses.append(asyncio.create_task(pool.pause_mission(MISSION_ID)))
 
-    async def is_paused():
-        state = (await pool._db.fetch_mission(MISSION_ID)).state["paused"]
-        return state and last_tracked_state(httpx_mock) == str(MissionState.paused)
+    async def is_tracked_as_paused():
+        return last_tracked_state(httpx_mock) == str(MissionState.paused)
 
     with monkeypatch.context() as m:
         m.setattr(Worker, "start", start_and_pause)
         await (pool.resume_mission(MISSION_ID) if resumed else submit_mission(pool))
         await wait_until(lambda: asyncio.sleep(0, bool(pauses)))
         await pauses[0]
-        await wait_until(is_paused)
+        assert (await pool._db.fetch_mission(MISSION_ID)).state["paused"]
+        await wait_until(is_tracked_as_paused)
         await pool.shutdown()
 
     pool = await start_pool()
@@ -254,3 +252,345 @@ async def test_resumed_mission_aborted_before_its_tree_starts_is_finished(
 
     pool = await start_pool()
     assert MISSION_ID not in pool._workers
+
+
+@pytest.mark.asyncio
+async def test_pause_queued_during_resume_is_saved_when_it_returns(
+    httpx_mock: HTTPXMock, start_pool, monkeypatch
+):
+    httpx_mock.add_response(json={}, is_reusable=True)
+    pool = await start_pool()
+    await submit_and_pause_mission(pool)
+
+    save_mission = pool._db.save_mission
+    pauses = []
+
+    async def save_and_queue_pause(mission):
+        if not pauses and not mission.paused:
+            # The resume is being saved: the pause waits for it, and the tree starts meanwhile
+            pauses.append(asyncio.create_task(pool.pause_mission(MISSION_ID)))
+            await wait_until_running(pool)
+        await save_mission(mission)
+
+    monkeypatch.setattr(pool._db, "save_mission", save_and_queue_pause)
+    await pool.resume_mission(MISSION_ID)
+    await pauses[0]
+    # Restart right away, without waiting for the DB
+    await pool.shutdown()
+
+    pool = await start_pool()
+    assert MISSION_ID not in pool._workers
+    assert (await pool._db.fetch_mission(MISSION_ID)).state["paused"]
+
+
+@pytest.mark.asyncio
+async def test_pause_raises_if_saving_fails_and_can_be_retried(
+    httpx_mock: HTTPXMock, start_pool, monkeypatch
+):
+    httpx_mock.add_response(json={}, is_reusable=True)
+    pool = await start_pool()
+    await submit_mission(pool)
+    await wait_until_running(pool)
+
+    async def failing_save(mission):
+        raise Exception("database is locked")
+
+    with monkeypatch.context() as m:
+        m.setattr(pool._db, "save_mission", failing_save)
+        task = pool._workers[MISSION_ID].get_task()
+        with pytest.raises(Exception, match="database is locked"):
+            await pool.pause_mission(MISSION_ID)
+        # The mission is stopped anyway
+        await asyncio.wait([task], timeout=10)
+        assert task.done()
+
+    await pool.pause_mission(MISSION_ID)
+    await pool.shutdown()
+    pool = await start_pool()
+    assert MISSION_ID not in pool._workers
+    await pool.resume_mission(MISSION_ID)
+    await wait_until_running(pool)
+
+
+class FakeInOrbit:
+    """Replies to all requests, and keeps the actions and mission states it receives"""
+
+    def __init__(self, httpx_mock: HTTPXMock):
+        self.actions = []
+        self.states = []
+        self.expressions = {}
+        httpx_mock.add_callback(self._reply, is_reusable=True)
+
+    def _reply(self, request: httpx.Request):
+        body = json.loads(request.content or "{}")
+        if "actionId" in body:
+            self.actions.append(body["actionId"])
+        if "state" in body:
+            self.states.append(body["state"])
+        if "expression" in body:
+            value = self.expressions.get(body["expression"])
+            return httpx.Response(200, json={"success": value is not None, "value": value})
+        return httpx.Response(200, json={})
+
+
+def find_node(node, label):
+    """Finds the innermost node with a label in a serialized tree"""
+    if isinstance(node, list):
+        return next((found for n in node if (found := find_node(n, label))), None)
+    if not isinstance(node, dict):
+        return None
+    found = find_node(list(node.values()), label)
+    return found or (node if node.get("label") == label else None)
+
+
+def starting(label):
+    def matches(tree):
+        node = find_node(tree, label)
+        # It is still marked as paused if a previous pause was received here
+        return node.get("start_ts") and node["state"] in ("", NODE_STATE_PAUSED)
+
+    return matches
+
+
+def ended(label, state):
+    return lambda tree: find_node(tree, label)["state"] == state
+
+
+async def interrupt_save(pool: WorkerPool, matches, interrupt):
+    """
+    Calls `interrupt` while the mission is being saved, the first time that its serialized tree
+    matches the condition. That save never ends by itself.
+    """
+    save_mission = pool._db.save_mission
+    saving = asyncio.Event()
+
+    async def blocked_save(mission):
+        if not saving.is_set() and matches(mission.state["tree"]):
+            saving.set()
+            await asyncio.Event().wait()
+        await save_mission(mission)
+
+    pool._db.save_mission = blocked_save
+
+    async def wait_and_interrupt():
+        await asyncio.wait_for(saving.wait(), timeout=10)
+        result = interrupt(MISSION_ID)
+        if asyncio.iscoroutine(result):
+            await result
+
+    return asyncio.create_task(wait_and_interrupt())
+
+
+async def submit_steps(pool: WorkerPool, steps):
+    mission = Mission(
+        id=MISSION_ID, robot_id="robot1", definition={"label": "Steps", "steps": steps}
+    )
+    await pool.submit_work(mission, MissionRuntimeOptions())
+
+
+async def wait_until_finished(pool: WorkerPool):
+    async def is_finished():
+        return (await pool._db.fetch_mission(MISSION_ID)).state["finished"]
+
+    await wait_until(is_finished)
+
+
+ACTION_STEPS = [
+    {"label": "first", "runAction": {"actionId": "A1", "arguments": {}}},
+    {
+        "label": "if",
+        "if": {
+            "expression": "yes",
+            "then": [
+                {
+                    "label": "nested",
+                    "runAction": {"actionId": "A2", "arguments": {}},
+                    "timeoutSecs": 60,
+                }
+            ],
+        },
+    },
+    {"label": "last", "runAction": {"actionId": "A3", "arguments": {}}},
+]
+FAILING_STEPS = [
+    {"label": "bad", "data": {"key": {"expression": "invalid"}}},
+    {"label": "last", "runAction": {"actionId": "A3", "arguments": {}}},
+]
+MISSION_LABEL = f"mission {MISSION_ID}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "pauses",
+    [
+        [starting(MISSION_LABEL)],
+        [starting("mission start")],
+        [starting("first")],
+        [ended("first", "success")],
+        [starting("nested")],
+        [ended("nested", "success")],
+        [starting("last")],
+        [starting("mission completed")],
+        # Resumed missions, and pausing twice at the same place
+        [starting(MISSION_LABEL), starting(MISSION_LABEL)],
+        [starting("first"), starting("first"), starting("nested"), starting("last")],
+    ],
+)
+async def test_mission_paused_while_saving_a_node_stays_paused(
+    httpx_mock: HTTPXMock, start_pool, pauses
+):
+    inorbit = FakeInOrbit(httpx_mock)
+    inorbit.expressions["yes"] = True
+
+    async def is_tracked_as_paused():
+        return inorbit.states[-1:] == [str(MissionState.paused)]
+
+    pool = await start_pool()
+    for i, matches in enumerate(pauses):
+        pause = await interrupt_save(pool, matches, pool.pause_mission)
+        await (pool.resume_mission(MISSION_ID) if i else submit_steps(pool, ACTION_STEPS))
+        worker = pool._workers.get(MISSION_ID)
+        await pause
+        assert (await pool._db.fetch_mission(MISSION_ID)).state["paused"]
+        await wait_until(is_tracked_as_paused)
+        await wait_until(lambda: asyncio.sleep(0, worker.get_task().done()))
+        actions = list(inorbit.actions)
+        await pool.shutdown()
+
+        pool = await start_pool()
+        assert MISSION_ID not in pool._workers
+        state = (await pool._db.fetch_mission(MISSION_ID)).state
+        assert state["paused"] and not state["finished"]
+        assert inorbit.actions == actions
+
+    await pool.resume_mission(MISSION_ID)
+    await wait_until_finished(pool)
+    # No step was skipped or repeated
+    assert inorbit.actions == ["A1", "A2", "A3"]
+    assert inorbit.states[-1] == str(MissionState.completed)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "steps,matches",
+    [
+        (ACTION_STEPS, starting(MISSION_LABEL)),
+        (ACTION_STEPS, starting("mission start")),
+        (ACTION_STEPS, starting("first")),
+        (ACTION_STEPS, starting("nested")),
+        (FAILING_STEPS, ended("bad", "error")),
+        (FAILING_STEPS, ended(MISSION_LABEL, "error")),
+        (FAILING_STEPS, starting("error handlers")),
+    ],
+)
+async def test_mission_aborted_while_saving_a_node_is_finished(
+    httpx_mock: HTTPXMock, start_pool, steps, matches
+):
+    inorbit = FakeInOrbit(httpx_mock)
+    inorbit.expressions["yes"] = True
+    pool = await start_pool()
+    abort = await interrupt_save(pool, matches, pool.abort_mission)
+    await submit_steps(pool, steps)
+    await abort
+    await wait_until_finished(pool)
+    assert inorbit.states[-1] == str(MissionState.aborted)
+    assert "A3" not in inorbit.actions
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "matches",
+    [
+        ended("bad", "error"),
+        ended(MISSION_LABEL, "error"),
+        starting("error handlers"),
+        starting("mission aborted"),
+    ],
+)
+async def test_mission_paused_while_a_step_fails_fails_when_resumed(
+    httpx_mock: HTTPXMock, start_pool, matches
+):
+    inorbit = FakeInOrbit(httpx_mock)
+    pool = await start_pool()
+    pause = await interrupt_save(pool, matches, pool.pause_mission)
+    await submit_steps(pool, FAILING_STEPS)
+    worker = pool._workers[MISSION_ID]
+    await pause
+    await wait_until(lambda: asyncio.sleep(0, worker.get_task().done()))
+    await pool.shutdown()
+    assert inorbit.states[-1] == str(MissionState.paused)
+
+    pool = await start_pool()
+    assert MISSION_ID not in pool._workers
+    await pool.resume_mission(MISSION_ID)
+    await wait_until_finished(pool)
+    # The failed step is not skipped
+    assert inorbit.states[-1] == str(MissionState.aborted)
+    assert inorbit.actions == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["pause_mission", "abort_mission"])
+async def test_mission_interrupted_in_its_last_save_is_finished(
+    httpx_mock: HTTPXMock, start_pool, action
+):
+    inorbit = FakeInOrbit(httpx_mock)
+    inorbit.expressions["yes"] = True
+    pool = await start_pool()
+    interrupt = await interrupt_save(
+        pool, lambda tree: tree["state"] == "success", getattr(pool, action)
+    )
+    await submit_steps(pool, ACTION_STEPS)
+    await interrupt
+    await wait_until_finished(pool)
+    assert inorbit.states[-1] == str(MissionState.completed)
+
+
+@pytest.mark.asyncio
+async def test_pausing_a_finished_mission_raises(httpx_mock: HTTPXMock, start_pool):
+    inorbit = FakeInOrbit(httpx_mock)
+    inorbit.expressions["yes"] = True
+    pool = await start_pool()
+    await submit_steps(pool, ACTION_STEPS)
+    await wait_until_finished(pool)
+    for _ in range(2):
+        with pytest.raises(MissionNotFoundException):
+            await pool.pause_mission(MISSION_ID)
+
+
+@pytest.mark.asyncio
+async def test_time_paused_before_a_step_starts_does_not_count(httpx_mock: HTTPXMock, start_pool):
+    FakeInOrbit(httpx_mock)
+    pool = await start_pool()
+    pause = await interrupt_save(pool, starting("wait"), pool.pause_mission)
+    await submit_steps(pool, [{"label": "wait", "timeoutSecs": 60}])
+    worker = pool._workers[MISSION_ID]
+    await pause
+    await wait_until(lambda: asyncio.sleep(0, worker.get_task().done()))
+    assert find_node(worker.dump_object()["tree"], "wait").get("start_ts") is None
+
+
+@pytest.mark.asyncio
+async def test_waypoint_is_sent_again_after_restarting_right_after_a_pause(
+    httpx_mock: HTTPXMock, start_pool
+):
+    inorbit = FakeInOrbit(httpx_mock)
+    pool = await start_pool()
+    waypoint = {"x": 1, "y": 2, "theta": 0, "frameId": "map"}
+    await submit_steps(pool, [{"label": "go", "waypoint": waypoint}])
+    wait_label = "Wait until waypoint is reached 'go'"
+
+    async def is_waiting():
+        tree = pool._workers[MISSION_ID].dump_object()["tree"]
+        return find_node(tree, wait_label)["state"] == NODE_STATE_RUNNING
+
+    await wait_until(is_waiting)
+    await pool.pause_mission(MISSION_ID)
+    # Pausing cancels the navigation, but its last changes are not saved
+    await pool.shutdown()
+
+    pool = await start_pool()
+    assert MISSION_ID not in pool._workers
+    await pool.resume_mission(MISSION_ID)
+    await wait_until(is_waiting)
+    assert [a for a in inorbit.actions if a.startswith("NavigateTo")] == ["NavigateTo-000000"] * 2
