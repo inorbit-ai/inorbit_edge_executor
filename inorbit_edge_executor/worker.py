@@ -39,6 +39,8 @@ class Worker(Observable):
         self._behavior_tree = None
         self._shared_memory = shared_memory
         self._task: asyncio.Task = None
+        # Set once the behavior tree starts executing, which happens after creating its task
+        self._tree_started = False
 
     def id(self):
         return self._mission.id
@@ -72,7 +74,10 @@ class Worker(Observable):
 
     async def execute(self):
         await self.start()
-        self._task = asyncio.create_task(self._behavior_tree.execute())
+        if self.paused:
+            # Paused before starting. pause_mission() takes care of saving it
+            return
+        self._task = asyncio.create_task(self._execute_tree())
         try:
             await self._task
             # if an unhandled exception is possible in a task (outside CancelledError),
@@ -93,6 +98,10 @@ class Worker(Observable):
             f"finished. State {self._behavior_tree.state}. Last error "
             f" {self._behavior_tree.last_error}"
         )
+
+    async def _execute_tree(self):
+        self._tree_started = True
+        await self._behavior_tree.execute()
 
     async def start(self):
         """
@@ -124,15 +133,29 @@ class Worker(Observable):
     def cancel(self):
         """Cancel the worker execution. Returns True if the worker was running, False otherwise."""
         if self._task:
-            self._task.cancel()
+            if self._tree_started:
+                self._task.cancel()
+            else:
+                # A task cancelled before its first step never runs, so the cancel handlers would be
+                # skipped. That step is already scheduled: cancel right after it.
+                self._task.get_loop().call_soon(self._task.cancel)
             return True
         return False
 
     async def pause(self):
-        """Mark the worker as paused and stop it execution"""
+        """
+        Mark the worker as paused and stop its execution. Returns False if the behavior tree had not
+        started: it won't run, so nothing else will save the worker or report it as paused.
+        """
+        self.set_paused(True)
         if self._task:
-            self.set_paused(True)
             self._task.cancel(CANCEL_TASK_PAUSE_MESSAGE)
+        return self._tree_started
+
+    async def report_paused(self):
+        """Mark the mission as paused in Mission Tracking, when there is no tree running to do it"""
+        if self._mt is not None:
+            await self._mt.pause()
 
     def get_task(self) -> asyncio.Task | None:
         """Get the task associated with the worker. This is used to wait for the task to complete during shutdown."""
