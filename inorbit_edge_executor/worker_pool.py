@@ -203,7 +203,7 @@ class WorkerPool:
             worker = self.build_worker_from_serialized(worker_state)
             logger.debug(f"Worker from serialized: {worker}")
             # If the worker was paused, resume it
-            await worker.resume()
+            resumed = await worker.resume()
             # Worker is being executed, it should be tracked in memory
             self._workers[worker._mission.id] = worker
             worker.subscribe(self)
@@ -211,6 +211,13 @@ class WorkerPool:
             # Start executing this mission. The behavior tree will resume from last
             # non-executed node
             asyncio.create_task(worker.execute())
+            if resumed:
+                # The resumed node was already started, so it won't notify until it finishes.
+                # Persist now, or the mission stays paused in the DB and a restart skips it.
+                # Done after starting the task so that an abort received while saving finds a running
+                # worker. The lock makes a pause wait, so that it is always saved last.
+                async with self._mutex:
+                    await self.persist(worker)
         except Exception as e:
             logger.warning(
                 f"Could not build worker {worker_state.mission_id} from serialized version. "
@@ -294,6 +301,7 @@ class WorkerPool:
 
         # Create worker, not yet started (it can still be discarded)
         worker = Worker(mission, options, shared_memory)
+        worker.set_mt(context.mt)
         try:
             bt = self._behavior_tree_builder.build_tree_for_mission(context)
             worker.set_behavior_tree(bt)
@@ -316,6 +324,10 @@ class WorkerPool:
         return {"id": mission_id}  # add status? "executing"
 
     async def persist(self, worker: Worker):
+        if self._workers.get(worker.id(), worker) is not worker:
+            # The mission was resumed by a new worker while this one was still pausing. Saving
+            # this one would mark the mission as paused again.
+            return
         try:
             await self._db.save_mission(worker.serialize())
             logger.debug(f"Mission {worker.id()} state persisted")
@@ -360,9 +372,11 @@ class WorkerPool:
         InvalidMissionStateException().
         """
         async with self._mutex:
-            if mission_id in self._workers:
-                await self._workers[mission_id].pause()
-                del self._workers[mission_id]
+            worker = self._workers.pop(mission_id, None)
+            if worker:
+                tree_started = await worker.pause()
+                if not tree_started:
+                    await self.persist(worker)
             else:
                 serialized_mission = await self._db.fetch_mission(mission_id=mission_id)
                 if serialized_mission and serialized_mission.state["paused"]:
@@ -371,6 +385,8 @@ class WorkerPool:
                 elif not serialized_mission or serialized_mission.state["finished"]:
                     logger.warning(f"Mission {mission_id} not found or it's already finished")
                     raise MissionNotFoundException()
+        if worker and not tree_started:
+            await worker.report_paused()
 
     async def resume_mission(self, mission_id) -> None:
         """
