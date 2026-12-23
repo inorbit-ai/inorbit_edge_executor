@@ -337,6 +337,7 @@ class WorkerPool:
     def abort_mission(self, mission_id: str) -> dict | bool:
         """
         Aborts running a mission. If there is no worker for the mission, it returns False.
+        Aborting it again while it is being aborted has no effect, and returns the same.
 
         Args:
             mission_id (str): InOrbit mission ID to abort.
@@ -348,7 +349,7 @@ class WorkerPool:
         """
         if mission_id in self._workers:
             ret = {"id": mission_id}
-            ret["cancelled"] = self._workers[mission_id].cancel()
+            ret["cancelled"] = self._workers[mission_id].abort()
             return ret
         else:
             return False
@@ -368,8 +369,8 @@ class WorkerPool:
     async def pause_mission(self, mission_id) -> None:
         """
         Pauses a running mission. If there's no worker for the mission, or it already finished, it
-        raises MissionNotFoundException(). If the mission is already paused it raises
-        InvalidMissionStateException().
+        raises MissionNotFoundException(). If the mission is already paused, or is being aborted, it
+        raises InvalidMissionStateException().
 
         The pause is already saved when this returns, so a restart won't run the mission until it is
         resumed. It doesn't wait for the current step to stop or for Mission Tracking to be updated.
@@ -377,6 +378,11 @@ class WorkerPool:
         retries the save.
         """
         async with self._mutex:
+            worker = self._workers.get(mission_id)
+            # During shutdown() all workers are cancelled, but their missions can still be paused
+            if self._running and worker and worker.aborting:
+                logger.warning(f"Mission {mission_id} is being aborted. It will not be paused")
+                raise InvalidMissionStateException()
             worker = self._workers.pop(mission_id, None)
             if worker and worker.finished:
                 logger.warning(f"Mission {mission_id} is already finished")

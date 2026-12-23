@@ -27,8 +27,8 @@ class TaskPausedException(BaseException):
 
 class InvalidMissionStateException(Exception):
     """
-    InvalidMissionStateException is raised when trying to pause an already paused mission
-    or resume a running mission"
+    InvalidMissionStateException is raised when trying to pause an already paused mission,
+    pause a mission that is being aborted, or resume a running mission
     """
 
     pass

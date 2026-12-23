@@ -10,7 +10,10 @@ from pytest_httpx import HTTPXMock
 from inorbit_edge_executor import behavior_tree
 from inorbit_edge_executor.behavior_tree import NODE_STATE_PAUSED, NODE_STATE_RUNNING, WaitNode
 from inorbit_edge_executor.datatypes import MissionRuntimeOptions
-from inorbit_edge_executor.exceptions import MissionNotFoundException
+from inorbit_edge_executor.exceptions import (
+    InvalidMissionStateException,
+    MissionNotFoundException,
+)
 from inorbit_edge_executor.inorbit import InOrbitAPI, MissionState
 from inorbit_edge_executor.mission import Mission
 from inorbit_edge_executor.sqlite_backend import SqliteDB
@@ -386,11 +389,11 @@ async def interrupt_save(pool: WorkerPool, matches, interrupt, after_commit=Fals
     return asyncio.create_task(wait_and_interrupt())
 
 
-async def submit_steps(pool: WorkerPool, steps):
+async def submit_steps(pool: WorkerPool, steps, options=None):
     mission = Mission(
         id=MISSION_ID, robot_id="robot1", definition={"label": "Steps", "steps": steps}
     )
-    await pool.submit_work(mission, MissionRuntimeOptions())
+    await pool.submit_work(mission, options or MissionRuntimeOptions())
 
 
 async def wait_until_finished(pool: WorkerPool):
@@ -697,3 +700,143 @@ async def test_waypoint_is_sent_again_after_restarting_right_after_a_pause(
     await pool.resume_mission(MISSION_ID)
     await wait_until(is_waiting)
     assert [a for a in inorbit.actions if a.startswith("NavigateTo")] == ["NavigateTo-000000"] * 2
+
+
+class SlowAbortInOrbit(FakeInOrbit):
+    """Doesn't reply to the requests that mark the mission as aborted until told to"""
+
+    def __init__(self, httpx_mock: HTTPXMock):
+        self.can_reply = asyncio.Event()
+        self.waiting = 0
+        # Requests that were replied, i.e. not interrupted
+        self.aborted = 0
+        self.unlocked = 0
+        super().__init__(httpx_mock)
+
+    async def _reply(self, request: httpx.Request):
+        response = super()._reply(request)
+        aborting = b'"aborted"' in request.content
+        if aborting:
+            self.waiting += 1
+            await self.can_reply.wait()
+        self.aborted += aborting
+        if request.url.path.endswith("/lock"):
+            self.unlocked += request.method == "DELETE"
+            return httpx.Response(204 if request.method == "DELETE" else 201)
+        return response
+
+    async def wait_for_requests(self, count):
+        await wait_until(lambda: asyncio.sleep(0, self.waiting == count))
+
+
+USE_LOCKS = MissionRuntimeOptions(useLocks=True)
+WAIT_STEPS = [{"label": "wait", "timeoutSecs": 60}]
+
+
+async def submit_and_abort(pool: WorkerPool, inorbit: SlowAbortInOrbit, steps):
+    """Leaves a mission in the middle of its cancel handlers"""
+    await submit_steps(pool, steps, USE_LOCKS)
+    if steps is FAILING_STEPS:
+        # Abort it while it runs the error handlers
+        await inorbit.wait_for_requests(1)
+    else:
+        await wait_until_running(pool)
+    assert pool.abort_mission(MISSION_ID) == {"id": MISSION_ID, "cancelled": True}
+    await inorbit.wait_for_requests(2 if steps is FAILING_STEPS else 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("steps", [WAIT_STEPS, FAILING_STEPS])
+async def test_aborting_again_does_not_interrupt_the_cancel_handlers(
+    httpx_mock: HTTPXMock, start_pool, steps
+):
+    inorbit = SlowAbortInOrbit(httpx_mock)
+    pool = await start_pool()
+    await submit_and_abort(pool, inorbit, steps)
+    for _ in range(2):
+        assert pool.abort_mission(MISSION_ID) == {"id": MISSION_ID, "cancelled": True}
+    inorbit.can_reply.set()
+    await wait_until_finished(pool)
+    assert (inorbit.aborted, inorbit.unlocked) == (1, 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("steps", [WAIT_STEPS, FAILING_STEPS])
+async def test_mission_being_aborted_cannot_be_paused(httpx_mock: HTTPXMock, start_pool, steps):
+    inorbit = SlowAbortInOrbit(httpx_mock)
+    pool = await start_pool()
+    await submit_and_abort(pool, inorbit, steps)
+    with pytest.raises(InvalidMissionStateException):
+        await pool.pause_mission(MISSION_ID)
+    inorbit.can_reply.set()
+    await wait_until_finished(pool)
+    assert (inorbit.aborted, inorbit.unlocked) == (1, 1)
+    assert not (await pool._db.fetch_mission(MISSION_ID)).state["paused"]
+    with pytest.raises(MissionNotFoundException):
+        await pool.pause_mission(MISSION_ID)
+
+
+@pytest.mark.asyncio
+async def test_shutdown_does_not_wait_for_the_handlers_of_an_aborted_mission(
+    httpx_mock: HTTPXMock, start_pool
+):
+    inorbit = SlowAbortInOrbit(httpx_mock)
+    pool = await start_pool()
+    await submit_and_abort(pool, inorbit, WAIT_STEPS)
+    # The handlers never end by themselves, and the timeout for shutting down is longer than this
+    await asyncio.wait_for(pool.shutdown(timeout=60), timeout=10)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restart", [False, True])
+async def test_mission_paused_after_it_was_completed_is_completed_when_resumed(
+    httpx_mock: HTTPXMock, start_pool, restart
+):
+    inorbit = SlowAbortInOrbit(httpx_mock)
+    inorbit.expressions["yes"] = True
+    pool = await start_pool()
+    pause = await interrupt_save(
+        pool, starting("unlock robot after mission completed"), pool.pause_mission
+    )
+    await submit_steps(pool, ACTION_STEPS, USE_LOCKS)
+    worker = pool._workers[MISSION_ID]
+    await pause
+    await wait_until(lambda: asyncio.sleep(0, worker.get_task().done()))
+    assert inorbit.states[-2:] == [str(MissionState.completed), str(MissionState.paused)]
+    assert inorbit.unlocked == 0
+    if restart:
+        await pool.shutdown()
+        pool = await start_pool()
+
+    await pool.resume_mission(MISSION_ID)
+    await wait_until_finished(pool)
+    assert inorbit.states[-1] == str(MissionState.completed)
+    assert inorbit.actions == ["A1", "A2", "A3"]
+    assert inorbit.unlocked == 1
+
+
+@pytest.mark.asyncio
+async def test_mission_paused_after_its_tree_ended_is_completed_when_resumed(
+    httpx_mock: HTTPXMock, start_pool, monkeypatch
+):
+    inorbit = FakeInOrbit(httpx_mock)
+    inorbit.expressions["yes"] = True
+    pool = await start_pool()
+    finishing = asyncio.Event()
+
+    async def blocked_finish(self):
+        finishing.set()
+        await asyncio.Event().wait()
+
+    with monkeypatch.context() as m:
+        m.setattr(Worker, "finish", blocked_finish)
+        await submit_steps(pool, ACTION_STEPS)
+        await asyncio.wait_for(finishing.wait(), timeout=10)
+        await pool.pause_mission(MISSION_ID)
+        await pool.shutdown()
+
+    pool = await start_pool()
+    await pool.resume_mission(MISSION_ID)
+    await wait_until_finished(pool)
+    assert inorbit.states[-1] == str(MissionState.completed)
+    assert inorbit.actions == ["A1", "A2", "A3"]

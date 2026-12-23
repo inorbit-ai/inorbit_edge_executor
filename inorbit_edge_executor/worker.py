@@ -1,6 +1,8 @@
 import asyncio
 
 from .behavior_tree import CANCEL_TASK_PAUSE_MESSAGE
+from .behavior_tree import MissionCompletedNode
+from .behavior_tree import NODE_STATE_SUCCESS
 from .datatypes import MissionRuntimeOptions
 from .datatypes import MissionRuntimeSharedMemory
 from .datatypes import MissionWorkerState
@@ -41,6 +43,8 @@ class Worker(Observable):
         self._task: asyncio.Task = None
         # Set once the behavior tree starts executing, which happens after creating its task
         self._tree_started = False
+        # Set by cancel(). The cancel handlers may still be running
+        self._cancelled = False
 
     def id(self):
         return self._mission.id
@@ -135,9 +139,20 @@ class Worker(Observable):
                 # the mission gets executed anyway.
                 pass
 
+    def abort(self):
+        """
+        Cancel the worker execution, only once: cancelling again would interrupt the cancel
+        handlers. Returns True if the worker was running or already cancelled, False otherwise.
+        """
+        return self._cancelled or self.cancel()
+
     def cancel(self):
-        """Cancel the worker execution. Returns True if the worker was running, False otherwise."""
+        """
+        Cancel the worker execution, including any cancel handlers that are already running.
+        Returns True if the worker was running, False otherwise.
+        """
         if self._task:
+            self._cancelled = True
             if self._tree_started:
                 self._task.cancel()
             else:
@@ -189,7 +204,14 @@ class Worker(Observable):
             # Mark the mission as un-paused in Mission Tracking
             # TODO(mike) Use null object pattern instead of checking for None everytime
             if self._mt is not None:
-                await self._mt.resume()
+                if any(
+                    isinstance(node, MissionCompletedNode) and node.state == NODE_STATE_SUCCESS
+                    for node in nodes
+                ):
+                    # Paused after it was reported as completed. That node won't run again
+                    await self._mt.completed()
+                else:
+                    await self._mt.resume()
             return True
         return False
 
@@ -223,6 +245,11 @@ class Worker(Observable):
     @property
     def paused(self):
         return self._paused
+
+    @property
+    def aborting(self):
+        """True from the moment it is cancelled until its cancel handlers finish"""
+        return self._cancelled and not self._paused and not self._finished
 
     @property
     def finished(self):
