@@ -703,7 +703,7 @@ async def test_waypoint_is_sent_again_after_restarting_right_after_a_pause(
 
 
 class SlowAbortInOrbit(FakeInOrbit):
-    """Doesn't reply to the requests that mark the mission as aborted until told to"""
+    """Doesn't reply to the requests of the cancel handlers until told to"""
 
     def __init__(self, httpx_mock: HTTPXMock):
         self.can_reply = asyncio.Event()
@@ -715,7 +715,7 @@ class SlowAbortInOrbit(FakeInOrbit):
 
     async def _reply(self, request: httpx.Request):
         response = super()._reply(request)
-        aborting = b'"aborted"' in request.content
+        aborting = b'"aborted"' in request.content or b"CancelNavGoal" in request.content
         if aborting:
             self.waiting += 1
             await self.can_reply.wait()
@@ -840,3 +840,168 @@ async def test_mission_paused_after_its_tree_ended_is_completed_when_resumed(
     await wait_until_finished(pool)
     assert inorbit.states[-1] == str(MissionState.completed)
     assert inorbit.actions == ["A1", "A2", "A3"]
+
+
+async def abort_and_shutdown(pool: WorkerPool, inorbit: SlowAbortInOrbit):
+    """Aborts the mission and shuts down right away. Then forgets what was sent until now"""
+
+    async def reply():
+        # The abort is being saved by the time its handlers wait for a reply
+        await inorbit.wait_for_requests(1)
+        inorbit.can_reply.set()
+
+    replying = asyncio.create_task(reply())
+    assert pool.abort_mission(MISSION_ID) == {"id": MISSION_ID, "cancelled": True}
+    await pool.shutdown()
+    await replying
+    inorbit.can_reply = asyncio.Event()
+    inorbit.actions, inorbit.states, inorbit.waiting, inorbit.unlocked = [], [], 0, 0
+
+
+WAYPOINT_STEP = {
+    "label": "waypoint",
+    "waypoint": {"x": 1, "y": 2, "theta": 0, "frameId": "map"},
+    "timeoutSecs": 60,
+}
+LAST_STEP = {"label": "last", "runAction": {"actionId": "A3", "arguments": {}}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "steps, label",
+    [
+        (WAIT_STEPS, "mission start"),
+        ([*WAIT_STEPS, LAST_STEP], "wait"),
+        ([WAYPOINT_STEP, LAST_STEP], "Wait until waypoint is reached 'waypoint'"),
+        (
+            [{"label": "if", "if": {"expression": "yes", "then": [WAYPOINT_STEP]}}, LAST_STEP],
+            "Wait until waypoint is reached 'waypoint'",
+        ),
+        (FAILING_STEPS, "mission aborted"),
+    ],
+)
+async def test_abort_before_a_restart_only_runs_the_cancel_handlers(
+    httpx_mock: HTTPXMock, start_pool, steps, label
+):
+    inorbit = SlowAbortInOrbit(httpx_mock)
+    inorbit.expressions["yes"] = True
+    pool = await start_pool()
+    interrupt = await interrupt_save(pool, starting(label), lambda _: None)
+    await submit_steps(pool, steps, USE_LOCKS)
+    await interrupt
+    navigates = any(a.startswith("NavigateTo") for a in inorbit.actions)
+    await abort_and_shutdown(pool, inorbit)
+    pool = await start_pool()
+    try:
+        await inorbit.wait_for_requests(1)
+        assert pool.abort_mission(MISSION_ID) == {"id": MISSION_ID, "cancelled": True}
+        with pytest.raises(InvalidMissionStateException):
+            await pool.pause_mission(MISSION_ID)
+    finally:
+        inorbit.can_reply.set()
+    await wait_until_finished(pool)
+    assert inorbit.states == [str(MissionState.aborted)]
+    assert inorbit.unlocked == 1
+    assert [a.split("-")[0] for a in inorbit.actions] == (["CancelNavGoal"] if navigates else [])
+
+
+@pytest.mark.asyncio
+async def test_abort_after_it_was_completed_stays_completed_after_a_restart(
+    httpx_mock: HTTPXMock, start_pool
+):
+    inorbit = SlowAbortInOrbit(httpx_mock)
+    pool = await start_pool()
+    interrupt = await interrupt_save(
+        pool, starting("unlock robot after mission completed"), lambda _: None
+    )
+    await submit_steps(pool, [LAST_STEP], USE_LOCKS)
+    await interrupt
+    assert inorbit.actions == ["A3"]
+    await abort_and_shutdown(pool, inorbit)
+    pool = await start_pool()
+    await wait_until_finished(pool)
+    assert inorbit.states == [str(MissionState.completed)]
+    assert inorbit.actions == []
+    assert inorbit.unlocked == 1
+
+
+async def abort_with_blocked_save(pool: WorkerPool):
+    """Aborts the mission while the DB doesn't reply. Returns an event that unblocks it"""
+    await submit_mission(pool)
+    await wait_until_running(pool)
+    save_mission = pool._db.save_mission
+    can_save = asyncio.Event()
+
+    async def blocked_save(mission):
+        await can_save.wait()
+        await save_mission(mission)
+
+    pool._db.save_mission = blocked_save
+    assert pool.abort_mission(MISSION_ID) == {"id": MISSION_ID, "cancelled": True}
+    return can_save
+
+
+@pytest.mark.asyncio
+async def test_shutdown_waits_until_an_abort_is_saved(httpx_mock: HTTPXMock, start_pool):
+    inorbit = FakeInOrbit(httpx_mock)
+    pool = await start_pool()
+    can_save = await abort_with_blocked_save(pool)
+    task = pool._workers[MISSION_ID].get_task()
+    shutdown = asyncio.create_task(pool.shutdown())
+    # Unblock it when there is nothing else to wait for
+    await wait_until(lambda: asyncio.sleep(0, task.done() and not pool._workers))
+    can_save.set()
+    await shutdown
+    pool = await start_pool()
+    await wait_until_finished(pool)
+    assert inorbit.states[-1] == str(MissionState.aborted)
+
+
+@pytest.mark.asyncio
+async def test_shutdown_does_not_wait_forever_to_save_an_abort(httpx_mock: HTTPXMock, start_pool):
+    FakeInOrbit(httpx_mock)
+    pool = await start_pool()
+    await abort_with_blocked_save(pool)
+    await asyncio.wait_for(pool.shutdown(timeout=0.01), timeout=10)
+
+
+@pytest.mark.asyncio
+async def test_abort_can_be_overridden_as_async(
+    httpx_mock: HTTPXMock, inorbit_api: InOrbitAPI, tmp_path
+):
+    class AsyncAbortPool(WorkerPool):
+        async def abort_mission(self, mission_id):
+            return super().abort_mission(mission_id)
+
+    inorbit = FakeInOrbit(httpx_mock)
+    for abort in (True, False):
+        db = SqliteDB(str(tmp_path / "missions.db"))
+        await db.connect()
+        pool = AsyncAbortPool(inorbit_api, db)
+        await pool.start()
+        if abort:
+            await submit_mission(pool)
+            await wait_until_running(pool)
+            result = await pool.abort_mission(MISSION_ID)
+            assert result == {"id": MISSION_ID, "cancelled": True}
+        else:
+            await wait_until_finished(pool)
+        await pool.shutdown()
+    assert inorbit.states[-1] == str(MissionState.aborted)
+    assert inorbit.states.count(str(MissionState.in_progress)) == 1
+
+
+@pytest.mark.asyncio
+async def test_mission_saved_without_the_abort_mark_is_resumed(httpx_mock: HTTPXMock, start_pool):
+    FakeInOrbit(httpx_mock)
+    pool = await start_pool()
+    await submit_mission(pool)
+    await wait_until_running(pool)
+    saved = await pool._db.fetch_mission(MISSION_ID)
+    # As saved by previous versions
+    saved.state.pop("aborted", None)
+    saved.finished = False
+    await pool._db.save_mission(saved)
+    await pool.shutdown()
+    pool = await start_pool()
+    await wait_until_running(pool)

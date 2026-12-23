@@ -77,6 +77,8 @@ class WorkerPool:
         self._running = False
         # Lock to protect workers pool state
         self._mutex = asyncio.Lock()
+        # Tasks that are saving an abort. shutdown() waits for them
+        self._abort_saves = set()
         self._behavior_tree_builder = (
             behavior_tree_builder if behavior_tree_builder else DefaultTreeBuilder()
         )
@@ -149,6 +151,10 @@ class WorkerPool:
         async with self._mutex:
             self._workers.clear()
 
+        # They started before cancelling the workers, so this only waits if the DB is slow
+        if self._abort_saves:
+            await asyncio.wait(self._abort_saves, timeout=timeout)
+
         # Shutdown the database connection
         await self._db.shutdown()
 
@@ -190,6 +196,8 @@ class WorkerPool:
         # NOTE (Elvio): This validation was added for backward compatibility when the pause/resume
         # feature was added
         worker.set_paused(serialized_worker.state.get("paused", False))
+        # Missing in missions saved by previous versions
+        worker.set_aborted(serialized_worker.state.get("aborted", False))
         # Set the MissionTrackingAPI from the context if available
         worker.set_mt(context.mt)
         return worker
@@ -338,6 +346,8 @@ class WorkerPool:
         """
         Aborts running a mission. If there is no worker for the mission, it returns False.
         Aborting it again while it is being aborted has no effect, and returns the same.
+        The abort is saved in the background, and shutdown() waits for it. If the service restarts
+        before the mission ends, only its cancel handlers run.
 
         Args:
             mission_id (str): InOrbit mission ID to abort.
@@ -348,8 +358,14 @@ class WorkerPool:
             False, if the mission was not found.
         """
         if mission_id in self._workers:
+            worker = self._workers[mission_id]
             ret = {"id": mission_id}
-            ret["cancelled"] = self._workers[mission_id].abort()
+            ret["cancelled"] = worker.abort()
+            task = worker.get_task()
+            if ret["cancelled"] and task and not worker.finished:
+                save = task.get_loop().create_task(self.persist(worker))
+                self._abort_saves.add(save)
+                save.add_done_callback(self._abort_saves.discard)
             return ret
         else:
             return False
@@ -379,8 +395,8 @@ class WorkerPool:
         """
         async with self._mutex:
             worker = self._workers.get(mission_id)
-            # During shutdown() all workers are cancelled, but their missions can still be paused
-            if self._running and worker and worker.aborting:
+            # shutdown() cancels all workers without aborting them: they can still be paused
+            if worker and worker.aborting:
                 logger.warning(f"Mission {mission_id} is being aborted. It will not be paused")
                 raise InvalidMissionStateException()
             worker = self._workers.pop(mission_id, None)
