@@ -1,7 +1,10 @@
 import asyncio
 
 from .behavior_tree import CANCEL_TASK_PAUSE_MESSAGE
+from .behavior_tree import BehaviorTreeErrorHandler
+from .behavior_tree import MissionAbortedNode
 from .behavior_tree import MissionCompletedNode
+from .behavior_tree import NODE_STATE_ERROR
 from .behavior_tree import NODE_STATE_SUCCESS
 from .datatypes import MissionRuntimeOptions
 from .datatypes import MissionRuntimeSharedMemory
@@ -45,6 +48,8 @@ class Worker(Observable):
         self._tree_started = False
         # Set by cancel(). The cancel handlers may still be running
         self._cancelled = False
+        # Set by abort() and saved, so that a restart finishes the abort. Not set by shutdown()
+        self._aborted = False
 
     def id(self):
         return self._mission.id
@@ -68,6 +73,10 @@ class Worker(Observable):
     def set_paused(self, paused):
         self._paused = paused
 
+    def set_aborted(self, aborted):
+        """Restore a saved abort: execute() will only run the cancel handlers"""
+        self._aborted = self._cancelled = aborted
+
     def set_mt(self, mt):
         """Set the MissionTrackingAPI for this worker"""
         self._mt = mt
@@ -81,7 +90,9 @@ class Worker(Observable):
         if self.paused:
             # Paused before starting. pause_mission() takes care of saving it
             return
-        self._task = asyncio.create_task(self._execute_tree())
+        # Only set here if it was aborted before a restart: abort() needs a task
+        run = self._finish_abort if self._aborted else self._behavior_tree.execute
+        self._task = asyncio.create_task(self._execute_tree(run))
         try:
             await self._task
             # if an unhandled exception is possible in a task (outside CancelledError),
@@ -103,14 +114,42 @@ class Worker(Observable):
             f" {self._behavior_tree.last_error}"
         )
 
-    async def _execute_tree(self):
+    async def _execute_tree(self, run):
         self._tree_started = True
         try:
-            await self._behavior_tree.execute()
+            await run()
         except asyncio.CancelledError:
             if not self._behavior_tree.already_executed():
                 raise
             # The tree already ended, and only its last save was interrupted. execute() saves again
+
+    async def _finish_abort(self):
+        """Runs the cancel handlers of the nodes that were running, inner ones first, and no steps"""
+        nodes = []
+        self._behavior_tree.collect_nodes(nodes)
+        if self._reported_as_completed(nodes):
+            # Don't report it as aborted. The abort may have done it before the restart
+            if self._mt is not None:
+                await self._mt.completed()
+            for node in nodes:
+                if isinstance(node, MissionAbortedNode):
+                    node.state = NODE_STATE_SUCCESS
+        for node in reversed(nodes):
+            if not isinstance(node, BehaviorTreeErrorHandler) or not node.cancelled_handler:
+                continue
+            # A cancelled node may not have run its handlers yet. If it did, they won't run again
+            ended = node.state in (NODE_STATE_SUCCESS, NODE_STATE_ERROR)
+            if not ended and (node is self._behavior_tree or node.start_ts):
+                if node.error_context is not None:
+                    node.error_context["last_error"] = node.behavior.last_error or "cancelled"
+                await node.cancelled_handler.execute()
+
+    @staticmethod
+    def _reported_as_completed(nodes):
+        return any(
+            isinstance(node, MissionCompletedNode) and node.state == NODE_STATE_SUCCESS
+            for node in nodes
+        )
 
     async def start(self):
         """
@@ -144,7 +183,9 @@ class Worker(Observable):
         Cancel the worker execution, only once: cancelling again would interrupt the cancel
         handlers. Returns True if the worker was running or already cancelled, False otherwise.
         """
-        return self._cancelled or self.cancel()
+        cancelled = self._cancelled or self.cancel()
+        self._aborted = self._aborted or cancelled
+        return cancelled
 
     def cancel(self):
         """
@@ -204,10 +245,7 @@ class Worker(Observable):
             # Mark the mission as un-paused in Mission Tracking
             # TODO(mike) Use null object pattern instead of checking for None everytime
             if self._mt is not None:
-                if any(
-                    isinstance(node, MissionCompletedNode) and node.state == NODE_STATE_SUCCESS
-                    for node in nodes
-                ):
+                if self._reported_as_completed(nodes):
                     # Paused after it was reported as completed. That node won't run again
                     await self._mt.completed()
                 else:
@@ -239,6 +277,7 @@ class Worker(Observable):
             "tree": self._behavior_tree.dump_object(),
             "finished": self._finished,
             "paused": self._paused,
+            "aborted": self._aborted,
             "robot_id": self.robot_id,
         }
 
@@ -248,8 +287,8 @@ class Worker(Observable):
 
     @property
     def aborting(self):
-        """True from the moment it is cancelled until its cancel handlers finish"""
-        return self._cancelled and not self._paused and not self._finished
+        """True from the moment it is aborted until its cancel handlers finish"""
+        return self._aborted and not self._paused and not self._finished
 
     @property
     def finished(self):
