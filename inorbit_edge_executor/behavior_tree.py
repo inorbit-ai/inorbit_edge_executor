@@ -192,6 +192,17 @@ class BehaviorTree(Observable):
     async def _execute(self):
         pass
 
+    async def _notify_start(self):
+        """Notifies that this node starts executing for the first time"""
+        await self.notify_observers()
+
+    def prepare_to_resume(self):
+        """
+        Called on every node of a paused tree before executing it again. Nodes that need to finish
+        what a pause started, in case it was saved before the tree stopped, reimplement this call.
+        """
+        pass
+
     def reset_execution(self):
         """
         Completely reset any "finished" state. This is internally used to mark nodes that already
@@ -228,15 +239,24 @@ class BehaviorTree(Observable):
         # some reason it could get paused or interruped, in that case, when the node
         # is about to get executed again the start_ts should remain the same one
         # that was set the first time it tried to execute.
-        if not self.start_ts:
-            self.start_ts = datetime.now().timestamp()
-            await self.notify_observers()
-        self.state = NODE_STATE_RUNNING
+        started = bool(self.start_ts)
         try:
+            if not started:
+                # Empty until it runs, also if it was paused here before. See Worker.pause()
+                self.state = ""
+                self.start_ts = datetime.now().timestamp()
+                await self._notify_start()
+                started = True
+            self.state = NODE_STATE_RUNNING
             await self._execute()
         except asyncio.CancelledError as e:
+            if not started:
+                # Interrupted while saving its start. Time spent paused must not count as execution
+                # time of a node that didn't run yet.
+                self.start_ts = None
             if str(e) == CANCEL_TASK_PAUSE_MESSAGE:
-                await self.on_pause()
+                if started:
+                    await self.on_pause()
                 self.state = NODE_STATE_PAUSED
                 self.last_error = "paused"
             else:
@@ -296,15 +316,17 @@ class BehaviorTreeSequential(BehaviorTree):
             # of current one, without requiring to execute everything in a single asyncio task
             if not node.already_executed():
                 await node.execute()
-                if node.state != NODE_STATE_SUCCESS:
-                    self.state = node.state
-                    self.last_error = f"{node.label}: {node.last_error}"
-                    return
             else:
                 logger.debug(
                     f"BTSequential: Skipping execution of already executed node {node.label} "
                     f"state={node.state}"
                 )
+            # Also checked for nodes that already ran: the mission may have been paused after a node
+            # failed, but before the failure was handled.
+            if node.state != NODE_STATE_SUCCESS:
+                self.state = node.state
+                self.last_error = f"{node.label}: {node.last_error}"
+                return
 
     def reset_execution(self):
         super().reset_execution()
@@ -363,15 +385,33 @@ class BehaviorTreeErrorHandler(BehaviorTree):
         self.pause_handler = pause_handler
         self.reset_execution_on_pause = reset_execution_on_pause
 
+    async def _notify_start(self):
+        # The start of this node is saved together with the start of its behavior, which follows.
+        # Handlers only run for the behavior, so a pause or abort must not be received before it.
+        pass
+
     async def _execute(self):
-        await self.behavior.execute()
-        if self.behavior.state == NODE_STATE_ERROR:
+        try:
+            await self.behavior.execute()
+            state = self.behavior.state
+        except asyncio.CancelledError as e:
+            # Interrupted while the behavior was saving its final state
+            state = self.behavior.state
+            if state == NODE_STATE_SUCCESS:
+                raise
+            if state == NODE_STATE_ERROR:
+                paused = str(e) == CANCEL_TASK_PAUSE_MESSAGE
+                state = NODE_STATE_PAUSED if paused else NODE_STATE_CANCELLED
+        if state == NODE_STATE_ERROR:
             if self.error_context is not None:
                 self.error_context["last_error"] = self.behavior.last_error
             await self.error_handler.execute()
             self.state = self.error_handler.state
             self.last_error = self.error_handler.last_error
-        elif self.behavior.state == NODE_STATE_CANCELLED:
+            if self.state in (NODE_STATE_CANCELLED, NODE_STATE_PAUSED):
+                # Interrupted before the error was handled
+                state = self.state
+        if state == NODE_STATE_CANCELLED:
             if self.error_context is not None:
                 self.error_context["last_error"] = self.behavior.last_error
             if self.cancelled_handler is not None:
@@ -379,9 +419,9 @@ class BehaviorTreeErrorHandler(BehaviorTree):
                 self.state = self.cancelled_handler.state
                 self.last_error = self.cancelled_handler.last_error
             else:
-                self.state = self.behavior.state
+                self.state = state
                 self.last_error = self.behavior.last_error
-        elif self.behavior.state == NODE_STATE_PAUSED:
+        elif state == NODE_STATE_PAUSED:
             if self.pause_handler is not None:
                 await self.pause_handler.execute()
                 # Resets the execution of the behavior tree and handlers
@@ -395,8 +435,18 @@ class BehaviorTreeErrorHandler(BehaviorTree):
                 # will be executed again when the worker resumes its execution.
                 raise TaskPausedException
             else:
-                self.state = self.behavior.state
+                self.state = state
                 self.last_error = self.behavior.last_error
+
+    def prepare_to_resume(self):
+        if (
+            self.reset_execution_on_pause
+            and not self.already_executed()
+            and self.behavior.state != NODE_STATE_SUCCESS
+        ):
+            # The pause handler may have run without saving this reset
+            self.behavior.reset_execution()
+            self.reset_handlers_execution()
 
     def reset_handlers_execution(self):
         if self.error_handler:
@@ -485,7 +535,7 @@ class TimeoutNode(BehaviorTree):
 
     async def _execute(self):
         real_timeout = self.start_ts + self.timeout_seconds - datetime.now().timestamp()
-        if real_timeout < 0:
+        if real_timeout < 0 and not self.wrapped_bt.already_executed():
             # Timeout time has elapsed, the service could have stopped or restarted.
             raise asyncio.TimeoutError(f"timeout after waiting {self.timeout_seconds} seconds")
         try:

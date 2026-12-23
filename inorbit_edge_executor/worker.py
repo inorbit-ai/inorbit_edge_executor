@@ -101,7 +101,12 @@ class Worker(Observable):
 
     async def _execute_tree(self):
         self._tree_started = True
-        await self._behavior_tree.execute()
+        try:
+            await self._behavior_tree.execute()
+        except asyncio.CancelledError:
+            if not self._behavior_tree.already_executed():
+                raise
+            # The tree already ended, and only its last save was interrupted. execute() saves again
 
     async def start(self):
         """
@@ -145,11 +150,19 @@ class Worker(Observable):
     async def pause(self):
         """
         Mark the worker as paused and stop its execution. Returns False if the behavior tree had not
-        started: it won't run, so nothing else will save the worker or report it as paused.
+        started: it won't run, so nothing else will report it as paused.
         """
+        already_paused = self.paused
         self.set_paused(True)
-        if self._task:
+        if self._task and not already_paused:
             self._task.cancel(CANCEL_TASK_PAUSE_MESSAGE)
+            # A node that is still saving its start won't run. The mission is saved before the node
+            # handles the pause, so discard its start now: time spent paused must not count.
+            nodes = []
+            self._behavior_tree.collect_nodes(nodes)
+            for node in nodes:
+                if not node.state:
+                    node.start_ts = None
         return self._tree_started
 
     async def report_paused(self):
@@ -169,6 +182,10 @@ class Worker(Observable):
             self.set_paused(False)
             # Clears any exception hadlers so that the pause handlers can execute again
             self._behavior_tree.reset_handlers_execution()
+            nodes = []
+            self._behavior_tree.collect_nodes(nodes)
+            for node in nodes:
+                node.prepare_to_resume()
             # Mark the mission as un-paused in Mission Tracking
             # TODO(mike) Use null object pattern instead of checking for None everytime
             if self._mt is not None:

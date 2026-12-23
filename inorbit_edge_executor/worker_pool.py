@@ -367,16 +367,30 @@ class WorkerPool:
 
     async def pause_mission(self, mission_id) -> None:
         """
-        Pauses a running mission. If there's no worker for the mission it raises
-        MissionNotFoundException(). If the mission is already paused it raises
+        Pauses a running mission. If there's no worker for the mission, or it already finished, it
+        raises MissionNotFoundException(). If the mission is already paused it raises
         InvalidMissionStateException().
+
+        The pause is already saved when this returns, so a restart won't run the mission until it is
+        resumed. It doesn't wait for the current step to stop or for Mission Tracking to be updated.
+        If saving fails, the mission is stopped anyway and the error is raised. Calling this again
+        retries the save.
         """
         async with self._mutex:
             worker = self._workers.pop(mission_id, None)
+            if worker and worker.finished:
+                logger.warning(f"Mission {mission_id} is already finished")
+                raise MissionNotFoundException()
             if worker:
                 tree_started = await worker.pause()
-                if not tree_started:
-                    await self.persist(worker)
+                saved = False
+                try:
+                    await self._db.save_mission(worker.serialize())
+                    saved = True
+                finally:
+                    if not saved:
+                        # Keep it, so that the pause can be retried
+                        self._workers[mission_id] = worker
             else:
                 serialized_mission = await self._db.fetch_mission(mission_id=mission_id)
                 if serialized_mission and serialized_mission.state["paused"]:
