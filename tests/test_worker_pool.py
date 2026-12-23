@@ -1,10 +1,13 @@
 import asyncio
 import json
+import time
+from datetime import datetime, timedelta
 
 import httpx
 import pytest
 import pytest_asyncio
 from pytest_httpx import HTTPXMock
+from inorbit_edge_executor import behavior_tree
 from inorbit_edge_executor.behavior_tree import NODE_STATE_PAUSED, NODE_STATE_RUNNING, WaitNode
 from inorbit_edge_executor.datatypes import MissionRuntimeOptions
 from inorbit_edge_executor.exceptions import MissionNotFoundException
@@ -356,16 +359,18 @@ def ended(label, state):
     return lambda tree: find_node(tree, label)["state"] == state
 
 
-async def interrupt_save(pool: WorkerPool, matches, interrupt):
+async def interrupt_save(pool: WorkerPool, matches, interrupt, after_commit=False):
     """
     Calls `interrupt` while the mission is being saved, the first time that its serialized tree
-    matches the condition. That save never ends by itself.
+    matches the condition. That save never ends by itself, although it can be already committed.
     """
     save_mission = pool._db.save_mission
     saving = asyncio.Event()
 
     async def blocked_save(mission):
         if not saving.is_set() and matches(mission.state["tree"]):
+            if after_commit:
+                await save_mission(mission)
             saving.set()
             await asyncio.Event().wait()
         await save_mission(mission)
@@ -568,6 +573,104 @@ async def test_time_paused_before_a_step_starts_does_not_count(httpx_mock: HTTPX
     await pause
     await wait_until(lambda: asyncio.sleep(0, worker.get_task().done()))
     assert find_node(worker.dump_object()["tree"], "wait").get("start_ts") is None
+
+
+def exit_when_pause_is_saved(pool: WorkerPool, pause: asyncio.Task):
+    """Drops all the saves done after the one in pause_mission(), as if the process ended there"""
+    save_mission = pool._db.save_mission
+
+    async def save_until_pause(mission):
+        if not mission.paused or asyncio.current_task() is pause:
+            await save_mission(mission)
+
+    pool._db.save_mission = save_until_pause
+
+
+def collect_nodes(node):
+    """Lists all the nodes in a serialized tree"""
+    if isinstance(node, list):
+        return [found for n in node for found in collect_nodes(n)]
+    if not isinstance(node, dict):
+        return []
+    return ([node] if "type" in node else []) + collect_nodes(list(node.values()))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("after_commit", [False, True])
+@pytest.mark.parametrize(
+    "label",
+    [
+        MISSION_LABEL,
+        "if",
+        "if - then",
+        "timeout for nested",
+        "nested",
+        "wait",
+        "timeout for go",
+        "go",
+        "Wait until waypoint is reached 'go'",
+    ],
+)
+async def test_first_saved_pause_has_no_start_for_a_node_that_did_not_run(
+    httpx_mock: HTTPXMock, start_pool, label, after_commit
+):
+    FakeInOrbit(httpx_mock).expressions["yes"] = True
+    waypoint = {"x": 1, "y": 2, "theta": 0, "frameId": "map"}
+    steps = [
+        ACTION_STEPS[1],
+        {"label": "wait", "timeoutSecs": 0},
+        {"label": "go", "waypoint": waypoint, "timeoutSecs": 60},
+    ]
+    pool = await start_pool()
+    # The second time, the mission is resumed and paused again in the same place
+    for resumed in (False, True):
+        interrupted = []
+
+        def matches(tree):
+            if starting(label)(tree):
+                interrupted.extend(collect_nodes(tree))
+            return bool(interrupted)
+
+        pause = await interrupt_save(pool, matches, pool.pause_mission, after_commit)
+        exit_when_pause_is_saved(pool, pause)
+        await (pool.resume_mission(MISSION_ID) if resumed else submit_steps(pool, steps))
+        await pause
+        await pool.shutdown()
+
+        pool = await start_pool()
+        assert MISSION_ID not in pool._workers
+        state = (await pool._db.fetch_mission(MISSION_ID)).state
+        assert state["paused"]
+        assert find_node(state["tree"], label).get("start_ts") is None
+        # Nodes that were really running, or had ended, keep their start
+        for before, saved in zip(interrupted, collect_nodes(state["tree"]), strict=True):
+            assert saved.get("start_ts") == (before.get("start_ts") if before["state"] else None)
+
+
+@pytest.mark.asyncio
+async def test_wait_lasts_its_full_time_if_paused_while_saving_its_start(
+    httpx_mock: HTTPXMock, start_pool, monkeypatch
+):
+    FakeInOrbit(httpx_mock)
+    wait_seconds = 0.3
+    pool = await start_pool()
+    pause = await interrupt_save(pool, starting("wait"), pool.pause_mission)
+    exit_when_pause_is_saved(pool, pause)
+    await submit_steps(pool, [{"label": "wait", "timeoutSecs": wait_seconds}])
+    await pause
+    await pool.shutdown()
+
+    class OneHourLater(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.now(tz) + timedelta(hours=1)
+
+    monkeypatch.setattr(behavior_tree, "datetime", OneHourLater)
+    pool = await start_pool()
+    resumed_at = time.monotonic()
+    await pool.resume_mission(MISSION_ID)
+    await wait_until_finished(pool)
+    assert time.monotonic() - resumed_at >= wait_seconds
 
 
 @pytest.mark.asyncio

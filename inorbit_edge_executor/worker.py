@@ -156,6 +156,13 @@ class Worker(Observable):
         self.set_paused(True)
         if self._task and not already_paused:
             self._task.cancel(CANCEL_TASK_PAUSE_MESSAGE)
+            # A node that is still saving its start won't run. The mission is saved before the node
+            # handles the pause, so discard its start now: time spent paused must not count.
+            nodes = []
+            self._behavior_tree.collect_nodes(nodes)
+            for node in nodes:
+                if not node.state:
+                    node.start_ts = None
         return self._tree_started
 
     async def report_paused(self):

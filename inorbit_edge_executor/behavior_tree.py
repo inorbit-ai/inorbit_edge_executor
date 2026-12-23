@@ -242,6 +242,8 @@ class BehaviorTree(Observable):
         started = bool(self.start_ts)
         try:
             if not started:
+                # Empty until it runs, also if it was paused here before. See Worker.pause()
+                self.state = ""
                 self.start_ts = datetime.now().timestamp()
                 await self._notify_start()
                 started = True
