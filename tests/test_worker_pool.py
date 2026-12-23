@@ -925,6 +925,26 @@ async def test_abort_after_it_was_completed_stays_completed_after_a_restart(
     assert inorbit.unlocked == 1
 
 
+@pytest.mark.asyncio
+async def test_abort_after_it_was_completed_unlocks_the_robot_without_mission_tracking(
+    httpx_mock: HTTPXMock, start_pool, monkeypatch
+):
+    inorbit = SlowAbortInOrbit(httpx_mock)
+    pool = await start_pool()
+    interrupt = await interrupt_save(
+        pool, starting("unlock robot after mission completed"), lambda _: None
+    )
+    await submit_steps(pool, [LAST_STEP], USE_LOCKS)
+    await interrupt
+    await abort_and_shutdown(pool, inorbit)
+    # The restored worker has no Mission Tracking
+    monkeypatch.setattr(Worker, "set_mt", lambda self, mt: None)
+    pool = await start_pool()
+    await wait_until_finished(pool)
+    assert inorbit.states == []
+    assert inorbit.unlocked == 1
+
+
 async def abort_with_blocked_save(pool: WorkerPool):
     """Aborts the mission while the DB doesn't reply. Returns an event that unblocks it"""
     await submit_mission(pool)

@@ -129,7 +129,8 @@ class Worker(Observable):
         self._behavior_tree.collect_nodes(nodes)
         if self._reported_as_completed(nodes):
             # Don't report it as aborted. The abort may have done it before the restart
-            await self._mt.completed()
+            if self._mt is not None:
+                await self._mt.completed()
             for node in nodes:
                 if isinstance(node, MissionAbortedNode):
                     node.state = NODE_STATE_SUCCESS
